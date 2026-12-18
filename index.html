@@ -2379,8 +2379,10 @@ var qrcode = function() {
 {
 /* Two roles in one page. Plain address = patient. Address with #v=<room>.<key> = doctor.
    The level travels through public MQTT brokers, encrypted with a key that exists only in
-   the QR code. All brokers are used at once, so one failing does not matter. */
-const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://mqtt.eclipseprojects.io:443/mqtt'];
+   the QR code. All brokers are used at once, so one failing does not matter.
+   Message from patient: l level, s stopped, t time, b time this patient screen took control.
+   If two patient screens share a code, the highest b wins and the other goes silent. */
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://public:public@public.cloud.shiftr.io'];
 const BEAT=1000;      // send the level at least this often, ms
 const STALE=3500;     // with nothing new for this long, the doctor's screen turns grey
 // Colour zones: highest level in the zone, background, text. Edit here to change thresholds.
@@ -2456,11 +2458,12 @@ if(doctor){
   document.title='רמזור כאב: רופא';
   let last=null,at=0,was=null;
   const ch=new Channel(match[1],match[2],'d',o=>{
-    if(!Number.isInteger(o.l)||o.l<0||o.l>10||!(o.t>(last?.t??0)))return;
+    if(!Number.isInteger(o.l)||o.l<0||o.l>10||!Number.isFinite(o.t)||!Number.isFinite(o.b))return;
+    if(last&&(o.b<last.b||o.b===last.b&&o.t<=last.t))return;
     last=o;at=performance.now();draw();ack();
   });
   const live=()=>!!last&&!document.hidden&&performance.now()-at<STALE;
-  const ack=()=>{if(live())ch.send({t:last.t})};
+  const ack=()=>{if(live())ch.send({t:last.t,b:last.b})};
   function draw(){
     if(!last)show('ממתין למטופל',GREY,null,'text');
     else if(!live())show('אין חיבור',GREY,null,'text');
@@ -2482,6 +2485,7 @@ if(doctor){
   let level=0,stopped=false;
   try{const o=JSON.parse(store(loc,'now'));if(Date.now()-o.at<15*60e3&&Number.isInteger(o.l)&&o.l>=0&&o.l<=10){level=o.l;stopped=!!o.s}}catch{}
   let drag=null,t=0,changedAt=0,changedT=0,seenAt=-1e9,seenT=0,ever=false,state='';
+  let born=Date.now(),active=true,topB=0;
   let ch,link;
 
   function join(fresh){
@@ -2493,23 +2497,25 @@ if(doctor){
     const q=qrcode(0,'M');q.addData(link);q.make();
     $('qr').innerHTML=q.createSvgTag({cellSize:4,margin:8,scalable:true});
     ch=new Channel(...id.split('.'),'p',o=>{
-      if(!(o.t>=seenT&&o.t<=t))return;
+      if(o.b>born){topB=o.b;active=false;drag=null;return status()}
+      if(o.b!==born||!(o.t>=seenT&&o.t<=t))return;
       seenT=o.t;seenAt=performance.now();
       if(!ever){ever=true;if(!$('pair').hidden){$('pair').hidden=true;buzz(60)}}
       status();
     });
     status();
   }
-  function send(){t=Math.max(t+1,Date.now());ch.send({l:level,s:stopped,t});return t}
+  function claim(){born=Math.max(Date.now(),topB+1);active=true;seenT=0;seenAt=-1e9;changedT=send();changedAt=performance.now();status()}
+  function send(){if(!active)return t;t=Math.max(t+1,Date.now());ch.send({l:level,s:stopped,t,b:born});return t}
   function status(){
     const now=performance.now();
     // Connected means: the doctor's phone confirmed recently, and confirmed the latest change.
-    const ok=now-seenAt<STALE&&(seenT>=changedT||now-changedAt<2500);
-    const s=ok?'ok':ever?'lost':'';
+    const ok=active&&now-seenAt<STALE&&(seenT>=changedT||now-changedAt<2500);
+    const s=ok?'ok':ever||!active?'lost':'';
     if(s==='lost'&&state==='ok')buzz([200,100,200,100,200]);
     state=s;
     $('link').className=s;
-    $('link').textContent=ok?'הרופא רואה אותך':ever?'הרופא לא רואה אותך!':'חיבור הרופא';
+    $('link').textContent=!active?'פתוח במסך אחר. הקשה תחזיר לכאן':ok?'הרופא רואה אותך':ever?'הרופא לא רואה אותך!':'חיבור הרופא';
   }
   function draw(){
     document.body.classList.toggle('stopped',stopped);
@@ -2526,6 +2532,9 @@ if(doctor){
     n=Math.max(0,Math.min(10,n));
     if(n!==level){level=n;buzz(25);changed()}
   }
+  // The first touch on a screen that lost control only takes control back.
+  document.addEventListener('pointerdown',e=>{if(!active){claim();if(pad.contains(e.target))e.stopPropagation()}},true);
+  document.addEventListener('keydown',()=>{if(!active)claim()},true);
   pad.addEventListener('pointerdown',e=>{
     if(stopped||drag||e.button)return;
     drag={id:e.pointerId,y:e.clientY,from:level,moved:false};
