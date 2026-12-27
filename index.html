@@ -27,6 +27,10 @@ button{font:inherit;color:inherit;cursor:pointer;touch-action:manipulation}
 #link.lost{background:#fff;color:#a00c22}
 #link.lost::before{background:#c8102e}
 
+#desk{display:flex;gap:10px;padding:max(10px,env(safe-area-inset-top)) 16px 10px;background:#111}
+#desk button{flex:1;min-height:48px;border:2px solid #fff;border-radius:12px;background:#111;color:#fff;font-weight:700}
+#desk #next.sure{background:#fff;color:#a00c22}
+
 #pad{flex:1;min-height:0;position:relative;display:grid;place-items:center;overflow:hidden;container-type:size}
 .patient #pad{touch-action:none;cursor:ns-resize}
 #num{font-weight:800;line-height:.9;text-align:center;font-variant-numeric:tabular-nums;font-size:min(85cqh,120cqw)}
@@ -55,13 +59,14 @@ footer{padding:12px 16px max(16px,env(safe-area-inset-bottom));background:#111}
 </style>
 </head>
 <body>
-<button id="link" type="button" hidden>חיבור הרופא</button>
+<header id="desk" hidden><button id="next" type="button">מטופל חדש</button><button id="again" type="button">הצגת הקוד</button></header>
+<button id="link" type="button" hidden>מתחבר לרופא…</button>
 <main id="pad"><div id="num">0</div><div id="bar" aria-hidden="true"></div></main>
 <footer id="foot" hidden><button id="stop" type="button">עצור</button></footer>
 <section id="pair" role="dialog" aria-modal="true" aria-labelledby="pt" hidden>
-  <h1 id="pt">הרופא סורק עם המצלמה</h1>
+  <h1 id="pt">המטופל סורק עם המצלמה</h1>
   <div id="qr"></div>
-  <p id="pmsg">המסך הזה ייסגר לבד כשהרופא יתחבר.</p>
+  <p id="pmsg">המסך הזה ייסגר לבד כשהמטופל יתחבר.</p>
   <div class="row"><button id="close" type="button">סגירה</button><button id="copy" type="button">העתקת קישור</button><button id="fresh" type="button">קוד חדש</button></div>
 </section>
 <p id="wake" hidden>הקשה על המסך תשאיר אותו דלוק</p>
@@ -2377,7 +2382,8 @@ var qrcode = function() {
 </script>
 <script>
 {
-/* Two roles in one page. Plain address = patient. Address with #v=<room>.<key> = doctor.
+/* Two roles in one page. Plain address = doctor. Address with #p=<room>.<key> = patient.
+   The doctor makes a new code for every patient, so an earlier patient cannot reach the screen.
    The level travels through public MQTT brokers, encrypted with a key that exists only in
    the QR code. All brokers are used at once, so one failing does not matter.
    Message from patient: l level, s stopped, t time, b time this patient screen took control.
@@ -2448,33 +2454,70 @@ class Channel{
   close(){this.closed=true;for(const c of this.clients)c.end(true)}
 }
 
-const match=/^#v=([\w-]{8,})\.([\w-]{22})$/.exec(location.hash);
-const doctor=!!match;
+const match=/^#p=([\w-]{8,})\.([\w-]{22})$/.exec(location.hash);
+const broken=!match&&location.hash.startsWith('#p=');
+const doctor=!match&&!broken;
 addEventListener('hashchange',()=>location.reload());
 document.addEventListener('pointerdown',awake);
 awake();
 
-if(doctor){
+if(broken){
+  show('הקוד לא תקין. סרקו שוב',GREY,null,'text');
+}else if(doctor){
   document.title='רמזור כאב: רופא';
-  let last=null,at=0,was=null;
-  const ch=new Channel(match[1],match[2],'d',o=>{
-    if(!Number.isInteger(o.l)||o.l<0||o.l>10||!Number.isFinite(o.t)||!Number.isFinite(o.b))return;
-    if(last&&(o.b<last.b||o.b===last.b&&o.t<=last.t))return;
-    last=o;at=performance.now();draw();ack();
-  });
+  $('desk').hidden=false;
+  const KEEP=30*60e3;   // a reopened page returns to the same patient for this long, ms
+  let last=null,at=-1e9,was=null,ch,link,id,saved=0,sure=0;
+  function join(fresh){
+    let o=null;
+    try{o=JSON.parse(store(loc,'room'))}catch{}
+    id=!fresh&&o&&Date.now()-o.at<KEEP&&/^[\w-]{8,}\.[\w-]{22}$/.test(o.id)?o.id:rnd(12)+'.'+rnd(16);
+    keep();
+    ch?.close();
+    last=null;at=-1e9;was=null;
+    link=location.href.split('#')[0]+'#p='+id;
+    const q=qrcode(0,'M');q.addData(link);q.make();
+    $('qr').innerHTML=q.createSvgTag({cellSize:4,margin:8,scalable:true});
+    $('pmsg').textContent='המסך הזה ייסגר לבד כשהמטופל יתחבר.';
+    $('pair').hidden=false;
+    ch=new Channel(...id.split('.'),'d',o=>{
+      if(!Number.isInteger(o.l)||o.l<0||o.l>10||!Number.isFinite(o.t)||!Number.isFinite(o.b))return;
+      if(last&&(o.b<last.b||o.b===last.b&&o.t<=last.t))return;
+      last=o;at=performance.now();$('pair').hidden=true;
+      if(Date.now()-saved>30e3)keep();
+      draw();ack();
+    });
+    draw();
+  }
+  function keep(){saved=Date.now();store(loc,'room',JSON.stringify({id,at:saved}))}
   const live=()=>!!last&&!document.hidden&&performance.now()-at<STALE;
   const ack=()=>{if(live())ch.send({t:last.t,b:last.b})};
   function draw(){
     if(!last)show('ממתין למטופל',GREY,null,'text');
     else if(!live())show('אין חיבור',GREY,null,'text');
     else showLevel(last.l,last.s);
+    $('again').hidden=live();
+    if(sure&&performance.now()-sure>4000)calm();
     const now=live()&&last.s;
     if(now&&was===false)buzz([300,100,300]);
     was=now;
   }
+  function calm(){sure=0;$('next').className='';$('next').textContent='מטופל חדש'}
+  // Replacing a patient who is connected right now takes a second tap.
+  $('next').addEventListener('click',()=>{
+    if(live()&&!sure){sure=performance.now();$('next').className='sure';$('next').textContent='לנתק את המטופל?';return}
+    calm();join(true);
+  });
+  $('again').addEventListener('click',()=>{$('pair').hidden=false});
+  $('close').addEventListener('click',()=>{$('pair').hidden=true});
+  $('fresh').addEventListener('click',()=>{join(true);$('pmsg').textContent='נוצר קוד חדש. הקוד הקודם כבר לא עובד.'});
+  $('copy').addEventListener('click',async()=>{
+    try{await navigator.clipboard.writeText(link);$('pmsg').textContent='הקישור הועתק.'}
+    catch{$('pmsg').textContent='ההעתקה לא הצליחה. אפשר לסרוק את הקוד.'}
+  });
   setInterval(()=>{draw();ack()},500);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)at=-1e9;draw();awake()});
-  draw();
+  join(false);
 }else{
   document.body.className='patient';
   $('link').hidden=$('foot').hidden=false;
@@ -2483,24 +2526,18 @@ if(doctor){
 
   // A page reopened in the middle of a treatment keeps its level, so the doctor never sees a false 0.
   let level=0,stopped=false;
-  try{const o=JSON.parse(store(loc,'now'));if(Date.now()-o.at<15*60e3&&Number.isInteger(o.l)&&o.l>=0&&o.l<=10){level=o.l;stopped=!!o.s}}catch{}
+  try{const o=JSON.parse(store(loc,'now'));if(o.r===match[1]&&Date.now()-o.at<15*60e3&&Number.isInteger(o.l)&&o.l>=0&&o.l<=10){level=o.l;stopped=!!o.s}}catch{}
+  const opened=performance.now();
   let drag=null,t=0,changedAt=0,changedT=0,seenAt=-1e9,seenT=0,ever=false,state='';
   let born=Date.now(),active=true,topB=0;
-  let ch,link;
+  let ch;
 
-  function join(fresh){
-    let id=store(loc,'pair');
-    if(fresh||!/^[\w-]{8,}\.[\w-]{22}$/.test(id||'')){id=rnd(12)+'.'+rnd(16);store(loc,'pair',id)}
-    ch?.close();
-    seenAt=-1e9;seenT=0;ever=false;
-    link=location.href.split('#')[0]+'#v='+id;
-    const q=qrcode(0,'M');q.addData(link);q.make();
-    $('qr').innerHTML=q.createSvgTag({cellSize:4,margin:8,scalable:true});
-    ch=new Channel(...id.split('.'),'p',o=>{
+  function join(){
+    ch=new Channel(match[1],match[2],'p',o=>{
       if(o.b>born){topB=o.b;active=false;drag=null;return status()}
       if(o.b!==born||!(o.t>=seenT&&o.t<=t))return;
       seenT=o.t;seenAt=performance.now();
-      if(!ever){ever=true;if(!$('pair').hidden){$('pair').hidden=true;buzz(60)}}
+      if(!ever){ever=true;buzz(60)}
       status();
     });
     status();
@@ -2511,11 +2548,11 @@ if(doctor){
     const now=performance.now();
     // Connected means: the doctor's phone confirmed recently, and confirmed the latest change.
     const ok=active&&now-seenAt<STALE&&(seenT>=changedT||now-changedAt<2500);
-    const s=ok?'ok':ever||!active?'lost':'';
+    const s=ok?'ok':ever||!active||now-opened>8000?'lost':'';
     if(s==='lost'&&state==='ok')buzz([200,100,200,100,200]);
     state=s;
     $('link').className=s;
-    $('link').textContent=!active?'פתוח במסך אחר. הקשה תחזיר לכאן':ok?'הרופא רואה אותך':ever?'הרופא לא רואה אותך!':'חיבור הרופא';
+    $('link').textContent=!active?'פתוח במסך אחר. הקשה תחזיר לכאן':ok?'הרופא רואה אותך':ever||now-opened>8000?'הרופא לא רואה אותך!':'מתחבר לרופא…';
   }
   function draw(){
     document.body.classList.toggle('stopped',stopped);
@@ -2525,7 +2562,7 @@ if(doctor){
     pad.setAttribute('aria-valuetext',stopped?'עצור':String(level));
   }
   function changed(){
-    store(loc,'now',JSON.stringify({l:level,s:stopped,at:Date.now()}));
+    store(loc,'now',JSON.stringify({r:match[1],l:level,s:stopped,at:Date.now()}));
     draw();changedT=send();changedAt=performance.now();
   }
   function set(n){
@@ -2558,15 +2595,8 @@ if(doctor){
     if(d&&!stopped){e.preventDefault();set(level+d)}
   });
   $('stop').addEventListener('click',()=>{drag=null;stopped=!stopped;buzz(stopped?[120,60,120]:25);changed()});
-  $('link').addEventListener('click',()=>{$('pair').hidden=false;$('close').focus()});
-  $('close').addEventListener('click',()=>{$('pair').hidden=true});
-  $('fresh').addEventListener('click',()=>{join(true);$('pmsg').textContent='נוצר קוד חדש. הקוד הקודם כבר לא עובד.'});
-  $('copy').addEventListener('click',async()=>{
-    try{await navigator.clipboard.writeText(link);$('pmsg').textContent='הקישור הועתק.'}
-    catch{$('pmsg').textContent='ההעתקה לא הצליחה. אפשר לסרוק את הקוד.'}
-  });
   document.addEventListener('visibilitychange',()=>{if(!document.hidden){awake();send()}});
-  join(false);draw();
+  join();draw();
   setInterval(()=>{if(!document.hidden)send();status()},BEAT);
 }
 }
